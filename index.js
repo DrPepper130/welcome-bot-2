@@ -326,4 +326,36 @@ client.on("guildMemberAdd", async (member) => {
   });
 });
 
-client.login(process.env.DISCORD_TOKEN);
+async function startBot() {
+  const response = await fetch(
+    "https://discord.com/api/v10/applications/@me",
+    {
+      headers: {
+        Authorization: `Bot ${process.env.DISCORD_TOKEN}`,
+      },
+    }
+  );
+
+  if (!response.ok) {
+    throw new Error(`Discord API error: ${response.status}`);
+  }
+
+  const app = await response.json();
+  const flags = app.flags || 0;
+
+  console.log("Application:", app.name);
+  console.log("Application ID:", app.id);
+  console.log("Server Members Intent:",
+    Boolean(flags & ((1 << 14) | (1 << 15)))
+  );
+  console.log("Message Content Intent:",
+    Boolean(flags & ((1 << 18) | (1 << 19)))
+  );
+
+  await client.login(process.env.DISCORD_TOKEN);
+}
+
+startBot().catch((err) => {
+  console.error("Startup failed:", err.message);
+  process.exit(1);
+});
