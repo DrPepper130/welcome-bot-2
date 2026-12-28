@@ -266,6 +266,11 @@ client.on("messageCreate", async (message) => {
 });
 
 client.on("interactionCreate", async (interaction) => {
+  console.log("INTERACTION RECEIVED:", {
+  guild: interaction.guildId,
+  button: interaction.customId,
+  process: process.pid
+});
   if (interaction.isButton()) {
     if (interaction.customId !== "redeem_key") return;
 
@@ -284,7 +289,13 @@ client.on("interactionCreate", async (interaction) => {
 
     modal.addComponents(row);
 
-    return interaction.showModal(modal);
+    try {
+  await interaction.showModal(modal);
+  console.log("Redemption modal opened successfully");
+} catch (err) {
+  console.error("Redemption modal failed:", err);
+}
+return;
   }
 
   if (interaction.isModalSubmit()) {
