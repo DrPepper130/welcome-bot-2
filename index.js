@@ -351,6 +351,12 @@ async function startBot() {
   }
 
   const app = await response.json();
+    console.log(
+    "HTTP interaction endpoint:",
+    app.interactions_endpoint_url
+      ? new URL(app.interactions_endpoint_url).hostname
+      : "None"
+    );
   const flags = app.flags || 0;
 
   console.log("Application:", app.name);
