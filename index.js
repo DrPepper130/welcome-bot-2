@@ -78,13 +78,14 @@ const VC_KICK_DELAY_SECONDS = Math.max(
   Number(process.env.VC_KICK_DELAY_SECONDS) || 10
 );
 
+const VC_NOTIFICATION_DURATION_MS = 7000;
+
 const VC_KICK_MESSAGE = (
   process.env.VC_KICK_MESSAGE ||
   "{user}, purchase VIP access to continue using the cams!"
 ).replace(/^"(.*)"$/s, "$1");
 
 const vcTimers = new Map();
-
 
 // ============================================
 // DAILY UPDATE CONFIGURATION
@@ -113,7 +114,6 @@ function pickRandomItems(array, count) {
     .slice(0, count);
 }
 
-
 // ============================================
 // RENDER WEB SERVER
 // ============================================
@@ -130,13 +130,12 @@ app.listen(PORT, () => {
   console.log(`Web server listening on ${PORT}`);
 });
 
-
 // ============================================
 // DISCORD CLIENT
 // ============================================
 
 if (!process.env.DISCORD_TOKEN) {
-  console.error("Missing DISCORD_TOKEN environment variable.");
+  console.error("Missing DISCORD_TOKEN.");
   process.exit(1);
 }
 
@@ -150,15 +149,12 @@ const client = new Client({
   ],
 });
 
-
 // ============================================
-// AUTOMATIC VOICE CHANNEL DISCONNECT
+// VC PERMISSION SYSTEM
 // ============================================
 
 function isVCExempt(member) {
-  if (!member || member.user.bot) {
-    return true;
-  }
+  if (!member || member.user.bot) return true;
 
   if (
     member.permissions.has(
@@ -174,15 +170,179 @@ function isVCExempt(member) {
 }
 
 function cancelVCTimer(timerKey) {
-  const existingTimer = vcTimers.get(timerKey);
+  const timer = vcTimers.get(timerKey);
 
-  if (existingTimer) {
-    clearTimeout(existingTimer);
+  if (timer) {
+    clearTimeout(timer);
     vcTimers.delete(timerKey);
   }
 }
 
-function startVCTimer(voiceState) {
+// Get all monitored voice channels in a server.
+function getMonitoredChannels(guild) {
+  return VC_AUTO_KICK_CHANNEL_IDS
+    .map(id => guild.channels.cache.get(id))
+    .filter(channel =>
+      channel && channel.isVoiceBased()
+    );
+}
+
+// Check whether the member has a personal Connect denial.
+function isVCBlocked(channel, memberId) {
+  const overwrite =
+    channel.permissionOverwrites.cache.get(memberId);
+
+  return Boolean(
+    overwrite?.deny.has(PermissionFlagsBits.Connect)
+  );
+}
+
+// Lock the member out of the monitored voice channels.
+async function lockMemberVC(member) {
+  const channels = getMonitoredChannels(member.guild);
+
+  let successfulLocks = 0;
+
+  for (const channel of channels) {
+    try {
+      await channel.permissionOverwrites.edit(
+        member,
+        {
+          Connect: false,
+        },
+        {
+          reason: "Free voice channel trial expired",
+        }
+      );
+
+      successfulLocks++;
+
+      console.log(
+        `[VC] Locked ${member.user.tag} out of ${channel.name}`
+      );
+
+    } catch (err) {
+      console.error(
+        `[VC] Failed to lock ${member.user.tag} out of ${channel.name}:`,
+        err
+      );
+    }
+  }
+
+  return successfulLocks;
+}
+
+// Restore access without changing unrelated permissions.
+async function unlockMemberVC(guild, memberId) {
+  const channels = getMonitoredChannels(guild);
+
+  for (const channel of channels) {
+    try {
+      const overwrite =
+        channel.permissionOverwrites.cache.get(memberId);
+
+      if (!overwrite) continue;
+
+      if (
+        !overwrite.deny.has(
+          PermissionFlagsBits.Connect
+        )
+      ) {
+        continue;
+      }
+
+      const remainingDenials =
+        overwrite.deny.remove(
+          PermissionFlagsBits.Connect
+        );
+
+      // Delete empty overrides to avoid accumulating them.
+      if (
+        remainingDenials.bitfield === 0n &&
+        overwrite.allow.bitfield === 0n
+      ) {
+        await overwrite.delete(
+          "Voice channel access restored"
+        );
+      } else {
+        await channel.permissionOverwrites.edit(
+          memberId,
+          {
+            Connect: null,
+          },
+          {
+            type: 1,
+            reason: "Voice channel access restored",
+          }
+        );
+      }
+
+      console.log(
+        `[VC] Restored access for ${memberId} in ${channel.name}`
+      );
+
+    } catch (err) {
+      console.error(
+        `[VC] Failed to restore access for ${memberId}:`,
+        err
+      );
+    }
+  }
+}
+
+// ============================================
+// TEMPORARY VC NOTIFICATION
+// ============================================
+
+async function sendVCNotification(member) {
+  if (!VC_NOTIFICATION_CHANNEL_ID) return;
+
+  try {
+    const channel = await member.guild.channels.fetch(
+      VC_NOTIFICATION_CHANNEL_ID
+    );
+
+    if (!channel || !channel.isTextBased()) {
+      console.error("[VC] Notification channel not found.");
+      return;
+    }
+
+    const notification = VC_KICK_MESSAGE
+      .replaceAll("{user}", `<@${member.id}>`)
+      .replaceAll("{username}", member.user.username);
+
+    const sentMessage = await channel.send({
+      content: notification,
+      allowedMentions: {
+        parse: [],
+        users: [member.id],
+      },
+    });
+
+    console.log(
+      `[VC] Notification sent for ${member.user.tag}`
+    );
+
+    // Delete notification after seven seconds.
+    setTimeout(() => {
+      sentMessage.delete().catch(err => {
+        console.error(
+          "[VC] Notification deletion failed:",
+          err
+        );
+      });
+    }, VC_NOTIFICATION_DURATION_MS);
+
+  } catch (err) {
+    console.error("[VC] Notification failed:", err);
+  }
+}
+
+// ============================================
+// AUTOMATIC VC TRIAL
+// ============================================
+
+async function startVCTimer(voiceState) {
   if (!VC_AUTO_KICK_ENABLED) return;
 
   const member = voiceState.member;
@@ -202,27 +362,40 @@ function startVCTimer(voiceState) {
     return;
   }
 
-  if (isVCExempt(member)) {
-    console.log(`[VC] ${member.user.tag} is exempt.`);
+  // VIP members, bots and administrators are exempt.
+  if (isVCExempt(member)) return;
+
+  const originalChannelId = voiceState.channelId;
+  const voiceChannel = voiceState.channel;
+
+  // Backup enforcement for members already blocked.
+  if (isVCBlocked(voiceChannel, member.id)) {
+    try {
+      await member.voice.disconnect(
+        "Voice channel trial already expired"
+      );
+    } catch (err) {
+      console.error("[VC] Blocked member disconnect failed:", err);
+    }
+
     return;
   }
 
-  const originalChannelId = voiceState.channelId;
-
   console.log(
-    `[VC] ${member.user.tag} joined monitored VC. ` +
-    `Timer started: ${VC_KICK_DELAY_SECONDS}s`
+    `[VC] ${member.user.tag} started a ` +
+    `${VC_KICK_DELAY_SECONDS}-second trial`
   );
 
   const timer = setTimeout(async () => {
     try {
       const currentMember =
-        await voiceState.guild.members.fetch(member.id);
+        await voiceState.guild.members.fetch({
+          user: member.id,
+          force: true,
+        });
 
-      // Stop if this timer was cancelled or replaced.
       if (vcTimers.get(timerKey) !== timer) return;
 
-      // Make sure they are still in the same VC.
       if (
         currentMember.voice.channelId !==
         originalChannelId
@@ -230,54 +403,48 @@ function startVCTimer(voiceState) {
         return;
       }
 
-      // Check whether they have gained VIP access.
+      // Check whether they purchased VIP during the trial.
       if (isVCExempt(currentMember)) return;
 
-      // Disconnect them from voice only.
-      await currentMember.voice.disconnect(
-        "Voice channel access time expired"
-      );
+      // Permanently deny Connect until access is restored.
+      const successfulLocks =
+        await lockMemberVC(currentMember);
 
-      console.log(
-        `[VC] Disconnected ${currentMember.user.tag}`
-      );
-
-      // Send notification after successful disconnect.
-      if (!VC_NOTIFICATION_CHANNEL_ID) return;
-
-      const notificationChannel =
-        await voiceState.guild.channels.fetch(
-          VC_NOTIFICATION_CHANNEL_ID
-        );
-
-      if (
-        !notificationChannel ||
-        !notificationChannel.isTextBased()
-      ) {
+      if (successfulLocks === 0) {
         console.error(
-          "[VC] Notification channel not found."
+          "[VC] No channel restrictions were applied."
         );
         return;
       }
 
-      const notification = VC_KICK_MESSAGE
-        .replaceAll("{user}", `<@${member.id}>`)
-        .replaceAll("{username}", member.user.username);
+      // Check VIP status again after applying restrictions.
+      if (isVCExempt(currentMember)) {
+        await unlockMemberVC(
+          currentMember.guild,
+          currentMember.id
+        );
+        return;
+      }
 
-      await notificationChannel.send({
-        content: notification,
-        allowedMentions: {
-          parse: [],
-          users: [member.id],
-        },
-      });
+      // Disconnect only if still in a monitored channel.
+      if (
+        VC_AUTO_KICK_CHANNEL_IDS.includes(
+          currentMember.voice.channelId
+        )
+      ) {
+        await currentMember.voice.disconnect(
+          "Free voice channel trial expired"
+        );
+      }
 
       console.log(
-        `[VC] Notification sent for ${member.user.tag}`
+        `[VC] Trial expired for ${currentMember.user.tag}`
       );
 
+      await sendVCNotification(currentMember);
+
     } catch (err) {
-      console.error("[VC] Auto disconnect failed:", err);
+      console.error("[VC] Trial expiration failed:", err);
 
     } finally {
       if (vcTimers.get(timerKey) === timer) {
@@ -290,10 +457,14 @@ function startVCTimer(voiceState) {
   vcTimers.set(timerKey, timer);
 }
 
+// ============================================
+// VOICE STATE EVENTS
+// ============================================
+
 client.on("voiceStateUpdate", (oldState, newState) => {
   if (!VC_AUTO_KICK_ENABLED) return;
 
-  // Ignore camera, mute, deafen and streaming changes.
+  // Ignore mute, deafen, camera and stream changes.
   if (oldState.channelId === newState.channelId) {
     return;
   }
@@ -303,12 +474,60 @@ client.on("voiceStateUpdate", (oldState, newState) => {
 
   cancelVCTimer(timerKey);
 
-  // Start a timer when joining or switching channels.
   if (newState.channelId) {
-    startVCTimer(newState);
+    startVCTimer(newState).catch(err => {
+      console.error("[VC] Voice state error:", err);
+    });
   }
 });
 
+// ============================================
+// MEMBERSHIP AND VIP ROLE EVENTS
+// ============================================
+
+// Clear restrictions when someone leaves the server.
+client.on("guildMemberRemove", async member => {
+  const timerKey = `${member.guild.id}:${member.id}`;
+
+  cancelVCTimer(timerKey);
+
+  await unlockMemberVC(member.guild, member.id);
+
+  console.log(
+    `[VC] Trial reset for departed member ${member.id}`
+  );
+});
+
+// Restore access when someone receives the VIP role.
+client.on("guildMemberUpdate", async (oldMember, newMember) => {
+  const timerKey =
+    `${newMember.guild.id}:${newMember.id}`;
+
+  const wasExempt = isVCExempt(oldMember);
+  const nowExempt = isVCExempt(newMember);
+
+  if (!wasExempt && nowExempt) {
+    cancelVCTimer(timerKey);
+
+    await unlockMemberVC(
+      newMember.guild,
+      newMember.id
+    );
+
+    console.log(
+      `[VC] VIP access restored for ${newMember.user.tag}`
+    );
+  }
+
+  // If VIP is removed, restart the trial if connected.
+  if (
+    wasExempt &&
+    !nowExempt &&
+    newMember.voice.channelId
+  ) {
+    startVCTimer(newMember.voice).catch(console.error);
+  }
+});
 
 // ============================================
 // DAILY IMAGE UPDATE
@@ -319,7 +538,7 @@ async function sendDailyUpdate(
 ) {
   if (DAILY_UPDATE_CHANNEL_IDS.length === 0) {
     return console.error(
-      "Missing DAILY_UPDATE_CHANNEL_IDS environment variable."
+      "Missing DAILY_UPDATE_CHANNEL_IDS."
     );
   }
 
@@ -415,12 +634,11 @@ async function sendDailyUpdate(
   );
 }
 
-
 // ============================================
 // BOT READY
 // ============================================
 
-client.once("ready", () => {
+client.once("clientReady", () => {
   console.log(`Bot is online as ${client.user.tag}`);
 
   cron.schedule(
@@ -447,42 +665,37 @@ client.once("ready", () => {
   console.log("[VC] Exempt roles:", VC_EXEMPT_ROLE_IDS);
   console.log("[VC] Delay:", VC_KICK_DELAY_SECONDS);
   console.log("[VC] Notification channel:", VC_NOTIFICATION_CHANNEL_ID);
+  console.log("[VC] Notification duration: 7 seconds");
 
-  // Monitor users already connected when the bot starts.
+  console.log(
+    "[BOT] Connected servers:",
+    client.guilds.cache.map(guild => ({
+      name: guild.name,
+      id: guild.id,
+    }))
+  );
+
   if (VC_AUTO_KICK_ENABLED) {
     for (const guild of client.guilds.cache.values()) {
       for (const state of guild.voiceStates.cache.values()) {
-        startVCTimer(state);
+        startVCTimer(state).catch(console.error);
       }
     }
   }
 });
-
 
 // ============================================
 // MESSAGE COMMANDS
 // ============================================
 
 client.on("messageCreate", async message => {
-
-  // Debug all incoming messages
-  console.log("[MESSAGE RECEIVED]", {
-    channel: message.channel.id,
-    guild: message.guildId,
-    author: message.author.tag,
-    isBot: message.author.bot,
-    command: message.content.startsWith("?")
-      ? message.content.split(/\s+/)[0]
-      : null,
-    contentLength: message.content.length,
-  });
-
   if (message.author.bot || !message.guild) return;
 
   const args = message.content.trim().split(/\s+/);
   const command = args[0].toLowerCase();
 
-  const isOwner = message.author.id === message.guild.ownerId;
+  const isOwner =
+    message.author.id === message.guild.ownerId;
 
   const isAdmin =
     isOwner ||
@@ -499,30 +712,23 @@ client.on("messageCreate", async message => {
     });
   }
 
-  // Basic connectivity test
+  // Basic connectivity test.
   if (command === "?ping") {
-    try {
-      await message.reply("🏓 Pong! Bot is working.");
-      console.log("[COMMAND] Ping successful");
-    } catch (err) {
-      console.error("[COMMAND] Ping failed:", err);
-    }
-
-    return;
+    return message.reply(
+      "🏓 Pong! Bot is working."
+    ).catch(console.error);
   }
 
-  // Check permissions for administrative commands
   const adminCommands = [
     "?joinvc",
     "?leavevc",
     "?vcstatus",
+    "?vcreset",
     "?dailytest",
     "?vip",
   ];
 
   if (adminCommands.includes(command) && !isAdmin) {
-    console.log("[COMMAND] Permission denied");
-
     return message.reply(
       "❌ You need Administrator permissions."
     ).catch(console.error);
@@ -533,12 +739,9 @@ client.on("messageCreate", async message => {
   // ------------------------------------------
 
   if (command === "?joinvc") {
-    if (!isAdmin) return;
-
     try {
       let voiceChannel = message.member.voice.channel;
 
-      // Optional: ?joinvc CHANNEL_ID
       if (args[1]) {
         const channelId = args[1].replace(/[<#>]/g, "");
 
@@ -583,6 +786,7 @@ client.on("messageCreate", async message => {
           VoiceConnectionStatus.Ready,
           20000
         );
+
       } catch (err) {
         if (
           connection.state.status !==
@@ -614,9 +818,8 @@ client.on("messageCreate", async message => {
   // ------------------------------------------
 
   if (command === "?leavevc") {
-    if (!isAdmin) return;
-
-    const connection = getVoiceConnection(message.guild.id);
+    const connection =
+      getVoiceConnection(message.guild.id);
 
     if (!connection) {
       return message.reply(
@@ -630,20 +833,89 @@ client.on("messageCreate", async message => {
   }
 
   // ------------------------------------------
+  // RESET A MEMBER'S VC TRIAL
+  // ------------------------------------------
+
+  if (command === "?vcreset") {
+    const memberId = args[1]
+      ?.replace(/[<@!>]/g, "");
+
+    if (!memberId || !/^\d+$/.test(memberId)) {
+      return message.reply(
+        "Usage: ?vcreset @user"
+      );
+    }
+
+    try {
+      const member =
+        await message.guild.members.fetch(memberId);
+
+      cancelVCTimer(
+        `${message.guild.id}:${member.id}`
+      );
+
+      await unlockMemberVC(
+        message.guild,
+        member.id
+      );
+
+      if (member.voice.channelId) {
+        await startVCTimer(member.voice);
+      }
+
+      return message.reply({
+        content: `✅ VC trial reset for <@${member.id}>.`,
+        allowedMentions: { parse: [] },
+      });
+
+    } catch (err) {
+      console.error("[VC] Manual reset failed:", err);
+
+      return message.reply(
+        "❌ Could not reset that member's trial."
+      );
+    }
+  }
+
+  // ------------------------------------------
   // VOICE CHANNEL STATUS
   // ------------------------------------------
 
   if (command === "?vcstatus") {
-    if (!isAdmin) return;
+    const connection =
+      getVoiceConnection(message.guild.id);
 
-    const connection = getVoiceConnection(message.guild.id);
+    const blockedMembers = new Set();
+
+    for (const channel of getMonitoredChannels(message.guild)) {
+      for (
+        const overwrite of
+        channel.permissionOverwrites.cache.values()
+      ) {
+        if (
+          overwrite.type === 1 &&
+          overwrite.deny.has(
+            PermissionFlagsBits.Connect
+          )
+        ) {
+          blockedMembers.add(overwrite.id);
+        }
+      }
+    }
+
+    const activeTimers = [...vcTimers.keys()]
+      .filter(key =>
+        key.startsWith(`${message.guild.id}:`)
+      ).length;
 
     return message.reply({
       content:
         "**Voice Channel System**\n" +
         `Auto kick: ${VC_AUTO_KICK_ENABLED ? "Enabled" : "Disabled"}\n` +
-        `Delay: ${VC_KICK_DELAY_SECONDS} seconds\n` +
-        `Active timers: ${vcTimers.size}\n` +
+        `Trial duration: ${VC_KICK_DELAY_SECONDS} seconds\n` +
+        `Notification duration: 7 seconds\n` +
+        `Active timers: ${activeTimers}\n` +
+        `Blocked members: ${blockedMembers.size}\n` +
         `Bot connected: ${connection ? "Yes" : "No"}\n` +
         `Monitored channels: ${VC_AUTO_KICK_CHANNEL_IDS
           .map(id => `<#${id}>`).join(", ")}\n` +
@@ -657,12 +929,8 @@ client.on("messageCreate", async message => {
   // ------------------------------------------
 
   if (command === "?dailytest") {
-    if (!isAdmin) return;
-
     try {
-      const customMessage = message.content
-        .replace("?dailytest", "")
-        .trim();
+      const customMessage = args.slice(1).join(" ");
 
       await sendDailyUpdate(
         customMessage || DAILY_UPDATE_MESSAGE
@@ -681,8 +949,6 @@ client.on("messageCreate", async message => {
   // ------------------------------------------
 
   if (command !== "?vip") return;
-
-  if (!isAdmin) return;
 
   const imgurImage = args[1];
   const accessVipContentLink = args[2];
@@ -730,10 +996,12 @@ client.on("messageCreate", async message => {
 
   } catch (err) {
     console.error("VIP embed failed:", err);
-    await message.reply("❌ Failed to create VIP embed.");
+
+    await message.reply(
+      "❌ Failed to create VIP embed."
+    );
   }
 });
-
 
 // ============================================
 // VIP REDEMPTION INTERACTIONS
@@ -802,14 +1070,27 @@ client.on("interactionCreate", async interaction => {
   }
 });
 
-
 // ============================================
-// WELCOME MESSAGES
+// WELCOME MESSAGES AND TRIAL RESET
 // ============================================
 
 client.on("guildMemberAdd", async member => {
   console.log(
     `New member joined: ${member.user.tag} (${member.id})`
+  );
+
+  // Restore their free trial when they rejoin the server.
+  cancelVCTimer(
+    `${member.guild.id}:${member.id}`
+  );
+
+  await unlockMemberVC(
+    member.guild,
+    member.id
+  );
+
+  console.log(
+    `[VC] New trial available for ${member.user.tag}`
   );
 
   const intervalMs = 200;
@@ -841,7 +1122,6 @@ client.on("guildMemberAdd", async member => {
   });
 });
 
-
 // ============================================
 // START BOT
 // ============================================
@@ -862,19 +1142,19 @@ async function startBot() {
     );
   }
 
-  const app = await response.json();
+  const application = await response.json();
 
   console.log(
     "HTTP interaction endpoint:",
-    app.interactions_endpoint_url
-      ? new URL(app.interactions_endpoint_url).hostname
+    application.interactions_endpoint_url
+      ? new URL(application.interactions_endpoint_url).hostname
       : "None"
   );
 
-  const flags = app.flags || 0;
+  const flags = application.flags || 0;
 
-  console.log("Application:", app.name);
-  console.log("Application ID:", app.id);
+  console.log("Application:", application.name);
+  console.log("Application ID:", application.id);
 
   console.log(
     "Server Members Intent:",
