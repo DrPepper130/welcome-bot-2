@@ -82,7 +82,7 @@ const VC_NOTIFICATION_DURATION_MS = 7000;
 
 const VC_KICK_MESSAGE = (
   process.env.VC_KICK_MESSAGE ||
-  "{user}, purchase VIP access to continue using the cams!"
+  "{user}, purchase VIP access here to unlock cams! 🔓"
 ).replace(/^"(.*)"$/s, "$1");
 
 const vcTimers = new Map();
