@@ -464,14 +464,69 @@ client.once("ready", () => {
 // ============================================
 
 client.on("messageCreate", async message => {
+
+  // Debug all incoming messages
+  console.log("[MESSAGE RECEIVED]", {
+    channel: message.channel.id,
+    guild: message.guildId,
+    author: message.author.tag,
+    isBot: message.author.bot,
+    command: message.content.startsWith("?")
+      ? message.content.split(/\s+/)[0]
+      : null,
+    contentLength: message.content.length,
+  });
+
   if (message.author.bot || !message.guild) return;
 
   const args = message.content.trim().split(/\s+/);
   const command = args[0].toLowerCase();
 
-  const isAdmin = message.member?.permissions.has(
-    PermissionFlagsBits.Administrator
-  );
+  const isOwner = message.author.id === message.guild.ownerId;
+
+  const isAdmin =
+    isOwner ||
+    message.member?.permissions.has(
+      PermissionFlagsBits.Administrator
+    );
+
+  if (command.startsWith("?")) {
+    console.log("[COMMAND DETECTED]", {
+      command,
+      user: message.author.tag,
+      owner: isOwner,
+      admin: isAdmin,
+    });
+  }
+
+  // Basic connectivity test
+  if (command === "?ping") {
+    try {
+      await message.reply("🏓 Pong! Bot is working.");
+      console.log("[COMMAND] Ping successful");
+    } catch (err) {
+      console.error("[COMMAND] Ping failed:", err);
+    }
+
+    return;
+  }
+
+  // Check permissions for administrative commands
+  const adminCommands = [
+    "?joinvc",
+    "?leavevc",
+    "?vcstatus",
+    "?dailytest",
+    "?vip",
+  ];
+
+  if (adminCommands.includes(command) && !isAdmin) {
+    console.log("[COMMAND] Permission denied");
+
+    return message.reply(
+      "❌ You need Administrator permissions."
+    ).catch(console.error);
+  }
 
   // ------------------------------------------
   // JOIN VOICE CHANNEL
