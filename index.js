@@ -644,6 +644,11 @@ async function sendDailyUpdate(
 
 client.once("clientReady", () => {
   console.log(`Bot is online as ${client.user.tag}`);
+  console.log("[PROOF] Version:", PROOF_SCAN_VERSION);
+  console.log("[PROOF] OPENAI_API_KEY:", proofApiKey() ? "PRESENT" : "MISSING");
+  console.log("[PROOF] Model:", PROOF_MODEL);
+  console.log("[PROOF] File upload support:", proofUploadSupported());
+  console.log("[PROOF] Process:", process.pid);
 
   cron.schedule(
     "0 0 * * *",
@@ -696,7 +701,19 @@ const PROOF_UPLOAD_BUTTON = "proof_upload_v1";
 const PROOF_MODAL_PREFIX = "proof_scan_v1:";
 const PROOF_FILES_FIELD = "proof_screenshots";
 const PROOF_RULE_FIELD = "Proof requirements";
-const PROOF_MODEL = process.env.PROOF_MODEL || "gpt-6.1-terra";
+const PROOF_SCAN_VERSION = "v2";
+const PROOF_MODEL = (process.env.PROOF_MODEL || "").trim() || "gpt-6.1-terra";
+const PROOF_PANEL_CACHE_MS = 30 * 60 * 1000;
+
+function proofApiKey() {
+  return (process.env.OPENAI_API_KEY || "").trim();
+}
+
+function proofUploadSupported() {
+  return typeof FileUploadBuilder === "function" &&
+    typeof LabelBuilder === "function" &&
+    typeof ModalBuilder.prototype.addLabelComponents === "function";
+}
 const PROOF_MAX_FILES = 10;
 const PROOF_MAX_FILE_BYTES = 4 * 1024 * 1024;
 const PROOF_MAX_TOTAL_BYTES = 20 * 1024 * 1024;
@@ -709,6 +726,11 @@ const PROOF_DAILY_LIMIT = Math.min(
 const proofLastAttempt = new Map();
 const proofActiveUsers = new Set();
 const proofAcceptedHashes = new Map();
+// Keep old panel messages temporarily so a form opened before a refresh
+// can still be processed. Proof images themselves are never cached here.
+const proofPanelCache = new Map();
+const proofLatestPanels = new Map();
+const proofChannelQueues = new Map();
 let proofActiveCount = 0;
 let proofDailyCount = 0;
 let proofDailyDate = "";
@@ -811,10 +833,16 @@ async function sendProofPanel(message) {
       );
     }
 
-    await message.channel.send({
-      embeds: [embed],
-      components: [buttons],
-      allowedMentions: { parse: [] },
+    await withProofChannelQueue(message.channel.id, async () => {
+      const previous = await currentProofPanel(message.channel);
+      const created = await message.channel.send({
+        embeds: [embed],
+        components: [buttons],
+        allowedMentions: { parse: [] },
+      });
+      rememberProofPanel(created, message.channel.id);
+      proofLatestPanels.set(message.channel.id, created);
+      await removePreviousProofPanel(previous, created, message.channel.id);
     });
   } catch (err) {
     console.error("[PROOF] Panel creation failed:", err.name);
@@ -845,6 +873,155 @@ function readProofPanel(message) {
       "Evaluate visible evidence only; do not assert the account belongs to the uploader.";
   }
   return embed.description;
+}
+
+function rememberProofPanel(panel, channelId) {
+  if (!panel?.id || !readProofPanel(panel)) return;
+  proofPanelCache.set(panel.id, {
+    panel,
+    channelId,
+    expires: Date.now() + PROOF_PANEL_CACHE_MS,
+  });
+}
+
+// Queue public result + refresh as a pair so overlapping scans never race
+// each other inside the same bot process.
+function withProofChannelQueue(channelId, task) {
+  const previous = proofChannelQueues.get(channelId) || Promise.resolve();
+  const next = previous.catch(() => {}).then(task);
+  proofChannelQueues.set(channelId, next);
+  return next.finally(() => {
+    if (proofChannelQueues.get(channelId) === next) {
+      proofChannelQueues.delete(channelId);
+    }
+  });
+}
+
+async function currentProofPanel(channel) {
+  if (!channel?.messages) return null;
+  const tracked = proofLatestPanels.get(channel.id);
+  if (tracked && readProofPanel(tracked)) {
+    const live = await channel.messages.fetch({ message: tracked.id, force: true })
+      .catch(() => null);
+    if (readProofPanel(live)) return live;
+    proofLatestPanels.delete(channel.id);
+  }
+  // On restart, rediscover the most recent official panel from history.
+  const recent = await channel.messages.fetch({ limit: 50 }).catch(() => null);
+  if (!recent || typeof recent.values !== "function") return null;
+  const panels = [...recent.values()].filter(panel => readProofPanel(panel));
+  panels.sort((a, b) => BigInt(b.id) > BigInt(a.id) ? 1 :
+    BigInt(b.id) < BigInt(a.id) ? -1 : 0);
+  return panels[0] || null;
+}
+
+async function removePreviousProofPanel(previous, created, channelId) {
+  if (!previous || previous.id === created.id || !readProofPanel(previous)) return;
+  // Store before deleting it: users might already have its modal open.
+  rememberProofPanel(previous, channelId);
+  try {
+    await previous.delete();
+  } catch (err) {
+    // 10008 means the message has already been deleted.
+    if (err.code !== 10008) console.error("[PROOF] Old panel removal failed:", err.code || err.name);
+  }
+}
+
+async function findSubmittedProofPanel(interaction, panelId) {
+  const channelId = interaction.channelId || interaction.channel?.id;
+  if (interaction.message?.id === panelId && readProofPanel(interaction.message)) {
+    rememberProofPanel(interaction.message, channelId);
+    return interaction.message;
+  }
+  const cached = proofPanelCache.get(panelId);
+  if (cached && cached.channelId === channelId && cached.expires > Date.now()) {
+    return cached.panel;
+  }
+  const panel = await interaction.channel?.messages.fetch(panelId).catch(() => null);
+  if (readProofPanel(panel)) {
+    rememberProofPanel(panel, channelId);
+    return panel;
+  }
+  return null;
+}
+
+function copyProofPanel(panel) {
+  const embed = panel.embeds[0];
+  // Copy authored embed fields rather than Discord's read-only proxy fields.
+  const freshEmbed = {
+    title: embed.title || undefined,
+    description: embed.description,
+    color: embed.color ?? 0x5865f2,
+    fields: embed.fields?.map(field => ({
+      name: field.name, value: field.value, inline: Boolean(field.inline),
+    })),
+  };
+  if (embed.image?.url) freshEmbed.image = { url: embed.image.url };
+  return {
+    embeds: [freshEmbed],
+    components: panel.components.map(row => ({
+      type: 1,
+      components: row.components.map(component => ({
+        type: 2,
+        style: component.style,
+        label: component.label,
+        ...(component.customId ? { custom_id: component.customId } : {}),
+        ...(component.url ? { url: component.url } : {}),
+        ...(component.emoji ? { emoji: {
+          id: component.emoji.id || undefined,
+          name: component.emoji.name || undefined,
+          animated: Boolean(component.emoji.animated),
+        }} : {}),
+        ...(component.disabled ? { disabled: true } : {}),
+      })),
+    })),
+    allowedMentions: { parse: [] },
+  };
+}
+
+async function postProofOutcome(interaction, sourcePanel, decision) {
+  const channel = interaction.channel;
+  if (!channel?.send || !["accepted", "denied"].includes(decision)) return;
+  try {
+    await withProofChannelQueue(channel.id, async () => {
+      // Public result is intentionally brief. Screenshots and detailed reasons
+      // are private; the only permitted ping is the person who submitted.
+      const content = decision === "accepted"
+        ? `✅ <@${interaction.user.id}>, your proof was **accepted**!`
+        : `❌ <@${interaction.user.id}>, your proof was **denied**. Check your private result for details.`;
+      await channel.send({
+        content,
+        allowedMentions: { parse: [], users: [interaction.user.id] },
+      });
+      // Prefer the newest panel; never overwrite a newer administrator edit
+      // with stale settings from an earlier open upload form.
+      const previous = await currentProofPanel(channel) || sourcePanel;
+      if (!readProofPanel(previous)) return;
+      const created = await channel.send(copyProofPanel(previous));
+      rememberProofPanel(created, channel.id);
+      proofLatestPanels.set(channel.id, created);
+      // Delete only after the replacement has been posted successfully.
+      await removePreviousProofPanel(previous, created, channel.id);
+    });
+  } catch (err) {
+    // A failed public ping or refresh must not turn an accepted scan into a denial.
+    console.error("[PROOF] Public result or panel refresh failed:", err.code || err.name);
+  }
+}
+
+async function sendProofStatus(message) {
+  return message.reply({
+    content:
+      "**Screenshot Verification Status**\n" +
+      "Bot version: " + PROOF_SCAN_VERSION + "\n" +
+      "OPENAI_API_KEY: " + (proofApiKey() ? "✅ PRESENT" : "❌ MISSING") + "\n" +
+      "Model: " + PROOF_MODEL + "\n" +
+      "File upload support: " + (proofUploadSupported() ? "✅ Supported" : "❌ Update discord.js") + "\n" +
+      "Process: " + process.pid + "\n" +
+      "Active scans: " + proofActiveCount + "\n" +
+      "Daily scans: " + proofDailyCount + "/" + PROOF_DAILY_LIMIT,
+    allowedMentions: { parse: [] },
+  }).catch(() => {});
 }
 
 function proofPrivate(content) {
@@ -931,7 +1108,7 @@ async function scanProofImages(rules, images) {
   const response = await fetch("https://api.openai.com/v1/responses", {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+      Authorization: `Bearer ${proofApiKey()}`,
       "Content-Type": "application/json",
     },
     signal: AbortSignal.timeout(90_000),
@@ -1012,6 +1189,9 @@ function cleanProofCaches(now) {
   for (const [key, item] of proofAcceptedHashes) {
     if (item.expires <= now) proofAcceptedHashes.delete(key);
   }
+  for (const [key, item] of proofPanelCache) {
+    if (item.expires <= now) proofPanelCache.delete(key);
+  }
 }
 
 function proofReused(images, guildId, userId) {
@@ -1026,12 +1206,15 @@ async function handleProofInteraction(interaction) {
     if (!interaction.guildId || !readProofPanel(interaction.message)) {
       return interaction.reply(proofPrivate("❌ Invalid verification panel."));
     }
-    if (!process.env.OPENAI_API_KEY) {
-      return interaction.reply(proofPrivate("⚠️ Screenshot scanning is not configured yet. Contact a moderator."));
+    if (!proofApiKey()) {
+      console.warn("[PROOF] OPENAI_API_KEY missing on process", process.pid);
+      return interaction.reply(proofPrivate("⚠️ Screenshot scanning is not configured yet. Ask an administrator to run ?proofstatus."));
     }
-    if (typeof FileUploadBuilder !== "function" || typeof LabelBuilder !== "function") {
+    if (!proofUploadSupported()) {
       return interaction.reply(proofPrivate("⚠️ The bot needs a newer discord.js version. Contact a moderator."));
     }
+    cleanProofCaches(Date.now());
+    rememberProofPanel(interaction.message, interaction.channelId || interaction.channel?.id);
     const uploader = new FileUploadBuilder()
       .setCustomId(PROOF_FILES_FIELD)
       .setMinValues(1)
@@ -1040,7 +1223,7 @@ async function handleProofInteraction(interaction) {
 
     const label = new LabelBuilder()
       .setLabel("Upload screenshots")
-      .setDescription("Non-NSFW only. Sent to OpenAI for review. Redact sensitive info. Max 4 MB per file.")
+      .setDescription("Non-NSFW only. AI review via OpenAI; result posted here. Redact sensitive information.")
       .setFileUploadComponent(uploader);
     const modal = new ModalBuilder()
       .setCustomId(PROOF_MODAL_PREFIX + interaction.message.id)
@@ -1052,19 +1235,27 @@ async function handleProofInteraction(interaction) {
   if (!interaction.isModalSubmit() ||
       !interaction.customId.startsWith(PROOF_MODAL_PREFIX)) return;
 
-  // Acknowledge privately immediately; there is no public proof message.
+  // Acknowledge privately immediately; only the outcome is posted publicly.
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-  const answer = content => interaction.editReply({
-    content,
-    allowedMentions: { parse: [] },
-  });
+  let sourcePanel = null;
+  const answer = async (content, decision = null) => {
+    try {
+      await interaction.editReply({ content, allowedMentions: { parse: [] } });
+    } catch (err) {
+      console.error("[PROOF] Private result failed:", err.code || err.name);
+    }
+    if (decision && sourcePanel) {
+      await postProofOutcome(interaction, sourcePanel, decision);
+    }
+  };
 
   const panelId = interaction.customId.slice(PROOF_MODAL_PREFIX.length);
   if (!interaction.guildId || !/^\d{17,20}$/.test(panelId)) {
     return answer("❌ Denied — invalid verification panel.");
   }
-  if (!process.env.OPENAI_API_KEY) {
-    return answer("⚠️ Scanning unavailable. Please contact a moderator.");
+  if (!proofApiKey()) {
+    console.warn("[PROOF] OPENAI_API_KEY missing on process", process.pid);
+    return answer("⚠️ Scanning unavailable. Ask an administrator to run ?proofstatus.");
   }
 
   const now = Date.now();
@@ -1086,10 +1277,10 @@ async function handleProofInteraction(interaction) {
   proofActiveCount++;
 
   try {
-    const panel = await interaction.channel?.messages.fetch(panelId).catch(() => null);
-    const rules = readProofPanel(panel);
+    sourcePanel = await findSubmittedProofPanel(interaction, panelId);
+    const rules = readProofPanel(sourcePanel);
     if (!rules) {
-      return await answer("❌ Denied — this panel is no longer available.");
+      return await answer("⚠️ This panel has expired. Please reopen the latest verification panel and try again.");
     }
 
     const files = interaction.fields.getUploadedFiles(PROOF_FILES_FIELD, true);
@@ -1114,7 +1305,7 @@ async function handleProofInteraction(interaction) {
 
     const images = [...uniqueImages.values()];
     if (proofReused(images, interaction.guildId, interaction.user.id)) {
-      return await answer("❌ Denied — an identical screenshot was previously accepted for another member. Submit your own evidence.");
+      return await answer("❌ Denied — an identical screenshot was previously accepted for another member. Submit your own evidence.", "denied");
     }
     if (proofDailyCount >= PROOF_DAILY_LIMIT) {
       return await answer("⚠️ The scanner reached its daily limit. Try again later.");
@@ -1133,16 +1324,16 @@ async function handleProofInteraction(interaction) {
       }
       console.log("[PROOF] Accepted visible evidence", interaction.guildId, interaction.user.id);
       return await answer("✅ **Accepted** — " + PROOF_REASON_MESSAGES.met +
-        "\nA screenshot check does not confirm authenticity, identity, or age. No role has been assigned.");
+        "\nA screenshot check does not confirm authenticity, identity, or age. No role has been assigned.", "accepted");
     }
     const reason = result.decision === "accepted"
       ? PROOF_REASON_MESSAGES.duplicate
       : PROOF_REASON_MESSAGES[result.reason];
     console.log("[PROOF] Denied", interaction.guildId, interaction.user.id);
-    return await answer("❌ **Denied** — " + reason);
+    return await answer("❌ **Denied** — " + reason, "denied");
   } catch (err) {
     if (err instanceof ProofInputError) {
-      return await answer("❌ **Denied** — " + err.message);
+      return await answer("❌ **Denied** — " + err.message, "denied");
     }
     // Do not log image data, screenshots, private text, credentials or API bodies.
     console.error("[PROOF] Scan unavailable:", err.name, err.message?.startsWith("Scanner API HTTP ") ? err.message : "");
@@ -1201,6 +1392,7 @@ client.on("messageCreate", async message => {
     "?dailytest",
     "?vip",
     "?verify",
+    "?proofstatus",
   ];
 
   if (adminCommands.includes(command) && !isAdmin) {
@@ -1211,6 +1403,9 @@ client.on("messageCreate", async message => {
 
   if (command === "?verify") {
     return sendProofPanel(message);
+  }
+  if (command === "?proofstatus") {
+    return sendProofStatus(message);
   }
 
   // ------------------------------------------
