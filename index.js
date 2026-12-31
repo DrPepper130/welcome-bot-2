@@ -701,7 +701,7 @@ const PROOF_UPLOAD_BUTTON = "proof_upload_v1";
 const PROOF_MODAL_PREFIX = "proof_scan_v1:";
 const PROOF_FILES_FIELD = "proof_screenshots";
 const PROOF_RULE_FIELD = "Proof requirements";
-const PROOF_SCAN_VERSION = "v4";
+const PROOF_SCAN_VERSION = "v5";
 const PROOF_MODEL = (process.env.PROOF_MODEL || "").trim() || "gpt-6.1-terra";
 const PROOF_PANEL_CACHE_MS = 30 * 60 * 1000;
 
@@ -1002,8 +1002,8 @@ async function postProofOutcome(interaction, sourcePanel, decision) {
       // Public result is intentionally brief. Screenshots and detailed reasons
       // are private; the only permitted ping is the person who submitted.
       const content = decision === "accepted"
-        ? `✅ <@${interaction.user.id}>, you have been **verified**!`
-        : `❌ <@${interaction.user.id}>, your proof was **denied**. Check your private result for details.`;
+        ? `✅ <@${interaction.user.id}>, you have been **verified**! Enjoy **cams + website access**!`
+        : `❌ <@${interaction.user.id}>, your proof was **denied**. X Post not found.`;
       await channel.send({
         content,
         allowedMentions: { parse: [], users: [interaction.user.id] },
