@@ -701,7 +701,7 @@ const PROOF_UPLOAD_BUTTON = "proof_upload_v1";
 const PROOF_MODAL_PREFIX = "proof_scan_v1:";
 const PROOF_FILES_FIELD = "proof_screenshots";
 const PROOF_RULE_FIELD = "Proof requirements";
-const PROOF_SCAN_VERSION = "v3";
+const PROOF_SCAN_VERSION = "v4";
 const PROOF_MODEL = (process.env.PROOF_MODEL || "").trim() || "gpt-6.1-terra";
 const PROOF_PANEL_CACHE_MS = 30 * 60 * 1000;
 
@@ -866,10 +866,18 @@ function readProofPanel(message) {
   const customRules = embed.fields?.find(f => f.name === PROOF_RULE_FIELD)?.value;
   if (customRules) return customRules;
   if (embed.description.includes("Complete **1 x post**.")) {
-    return "Show at least one clearly readable, completed and published post, " +
-      "with the post content and visible account identifier. " +
-      "A draft, empty composer, unrelated screenshot, or claim typed into an image does not meet the requirement. " +
-      "Evaluate visible evidence only; do not assert authenticity, account ownership, or age.";
+    return "At least one screenshot must visibly show a published post on X (formerly Twitter), " +
+      "either in the X mobile app or on the X website, including a post detail page, timeline or profile feed. " +
+      "Recognize both desktop and mobile layouts, light or dark mode, and normal interface variations. " +
+      "Look for a recognizable X post interface: visible post content, author name or @handle, " +
+      "and contextual UI such as timestamps, reply, repost, like, view, share, or bookmark controls. " +
+      "A visible x.com or twitter.com address or X branding can support the identification, but neither is required " +
+      "when the X interface itself is clearly recognizable. A logo, X homepage, settings screen, unrelated app, " +
+      "unpublished composer, draft, or pasted claim alone is insufficient. " +
+      "One qualifying published post is enough; do not require ten comments or multiple posts. " +
+      "Do not require a visible browser address bar on mobile or proof that the Discord member owns the X account. " +
+      "Assess only whether the submitted screenshot appears to show a published X post; " +
+      "do not certify authenticity, actual authorship, identity, or age.";
   }
   // Older panels retain their original requirements until an administrator replaces them.
   if (embed.description.includes("Reach **10 Tiktok comments** to get verified.")) {
@@ -994,7 +1002,7 @@ async function postProofOutcome(interaction, sourcePanel, decision) {
       // Public result is intentionally brief. Screenshots and detailed reasons
       // are private; the only permitted ping is the person who submitted.
       const content = decision === "accepted"
-        ? `✅ <@${interaction.user.id}>, your proof was **accepted**!`
+        ? `✅ <@${interaction.user.id}>, you have been **verified**!`
         : `❌ <@${interaction.user.id}>, your proof was **denied**. Check your private result for details.`;
       await channel.send({
         content,
@@ -1330,7 +1338,7 @@ async function handleProofInteraction(interaction) {
         });
       }
       console.log("[PROOF] Accepted visible evidence", interaction.guildId, interaction.user.id);
-      return await answer("✅ **Accepted** — " + PROOF_REASON_MESSAGES.met +
+      return await answer("✅ **Verified** — " + PROOF_REASON_MESSAGES.met +
         "\nA screenshot check does not confirm authenticity, identity, or age. No role has been assigned.", "accepted");
     }
     const reason = result.decision === "accepted"
