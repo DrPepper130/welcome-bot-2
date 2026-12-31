@@ -701,7 +701,7 @@ const PROOF_UPLOAD_BUTTON = "proof_upload_v1";
 const PROOF_MODAL_PREFIX = "proof_scan_v1:";
 const PROOF_FILES_FIELD = "proof_screenshots";
 const PROOF_RULE_FIELD = "Proof requirements";
-const PROOF_SCAN_VERSION = "v2";
+const PROOF_SCAN_VERSION = "v3";
 const PROOF_MODEL = (process.env.PROOF_MODEL || "").trim() || "gpt-6.1-terra";
 const PROOF_PANEL_CACHE_MS = 30 * 60 * 1000;
 
@@ -762,7 +762,7 @@ function proofTutorialText(url) {
   const match = parsed.pathname.match(/^\/channels\/\d+\/(\d+)(?:\/\d+)?$/);
   return ["discord.com", "www.discord.com"].includes(parsed.hostname) && match
     ? `<#${match[1]}>`
-    : "[Tutorial](" + url + ")";
+    : "[Start](" + url + ")";
 }
 
 function parseProofPanel(message) {
@@ -784,10 +784,10 @@ function parseProofPanel(message) {
   const title = parts[0] || "🔞 Get Your FREE NSFW Content!";
   const description = (parts[1] ||
     "**Follow the simple steps below to unlock your NSFW content!:**\n\n" +
-    `> 1. Watch ${proofTutorialText(tutorialURL)} to see how it works.\n` +
-    "> 2. Press **Upload Screenshots**.\n" +
-    "> 3. Upload your proof with your comments visible.\n" +
-    "> 4. Reach **10 Tiktok comments** to get verified.\n" +
+    `> 1. Visit ${proofTutorialText(tutorialURL)} to see how it works.\n` +
+    "> 2. **Complete the task.**\n" +
+    "> 3. Complete **1 x post**.\n" +
+    "> 4. Press **Upload Screenshots** and show proof of your completed post.\n" +
     "> 5. Done, enjoy your free access!"
   ).replace(/\\n/g, "\n");
   const rules = parts[2]?.replace(/\\n/g, "\n") || null;
@@ -820,14 +820,14 @@ async function sendProofPanel(message) {
         .setLabel("📸 Upload Screenshots")
         .setStyle(ButtonStyle.Success),
       new ButtonBuilder()
-        .setLabel("📖 Tutorial")
+        .setLabel("▶️ Start")
         .setStyle(ButtonStyle.Link)
         .setURL(settings.tutorialURL)
     );
     if (settings.buyURL) {
       buttons.addComponents(
         new ButtonBuilder()
-          .setLabel("🛒 Buy Access")
+          .setLabel("⚡ Instant Access")
           .setStyle(ButtonStyle.Link)
           .setURL(settings.buyURL)
       );
@@ -865,6 +865,13 @@ function readProofPanel(message) {
   if (!embed?.description) return null;
   const customRules = embed.fields?.find(f => f.name === PROOF_RULE_FIELD)?.value;
   if (customRules) return customRules;
+  if (embed.description.includes("Complete **1 x post**.")) {
+    return "Show at least one clearly readable, completed and published post, " +
+      "with the post content and visible account identifier. " +
+      "A draft, empty composer, unrelated screenshot, or claim typed into an image does not meet the requirement. " +
+      "Evaluate visible evidence only; do not assert authenticity, account ownership, or age.";
+  }
+  // Older panels retain their original requirements until an administrator replaces them.
   if (embed.description.includes("Reach **10 Tiktok comments** to get verified.")) {
     return "Show at least 10 distinct, readable TikTok comments posted by the same visible account. " +
       "Count only distinct comments visibly attributed to that account, not a count typed into an image, " +
