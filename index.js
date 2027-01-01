@@ -703,7 +703,7 @@ const PROOF_MODAL_PREFIX = "proof_scan_v6:";
 const PROOF_LEGACY_MODAL_PREFIX = "proof_scan_v1:";
 const PROOF_FILES_FIELD = "proof_screenshots";
 const PROOF_RULE_FIELD = "Proof requirements";
-const PROOF_SCAN_VERSION = "v8";
+const PROOF_SCAN_VERSION = "v9";
 const PROOF_VERIFIED_ROLE_ID = "1587164328484798474";
 
 function proofModalPrefix(customId) {
@@ -1068,7 +1068,8 @@ async function showPrivateProofPreview(interaction, images) {
 
 async function postProofOutcome(interaction, sourcePanel, decision, options = {}) {
   const channel = interaction.channel;
-  if (!channel?.send || !["accepted", "denied"].includes(decision)) return;
+  if (!channel?.send || !["accepted", "denied"].includes(decision)) return false;
+  let publicResultPosted = false;
   try {
     await withProofChannelQueue(channel.id, async () => {
       // Publish only screenshots that passed the public-content check and were
@@ -1096,6 +1097,7 @@ async function postProofOutcome(interaction, sourcePanel, decision, options = {}
           content: content + "\n⚠️ The screenshots could not be attached.",
         });
       }
+      publicResultPosted = true;
       // Prefer the newest panel; never overwrite a newer administrator edit
       // with stale settings from an earlier open upload form.
       const previous = await currentProofPanel(channel) || sourcePanel;
@@ -1110,6 +1112,7 @@ async function postProofOutcome(interaction, sourcePanel, decision, options = {}
     // A failed public ping or refresh must not turn an accepted scan into a denial.
     console.error("[PROOF] Public result or panel refresh failed:", err.code || err.name);
   }
+  return publicResultPosted;
 }
 
 async function sendProofStatus(message) {
@@ -1372,12 +1375,29 @@ async function handleProofInteraction(interaction) {
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
   let sourcePanel = null;
   const answer = async (content, decision = null, options = {}) => {
+    if (decision === "accepted" && sourcePanel) {
+      // Keep the private scanning preview only while the check is in progress.
+      // Once the public verified result is posted, remove the ephemeral reply.
+      const published = await postProofOutcome(interaction, sourcePanel, decision, options);
+      if (published) {
+        try {
+          await interaction.deleteReply();
+          return;
+        } catch (err) {
+          console.error("[PROOF] Could not remove private preview:", err.code || err.name);
+        }
+      } else {
+        content += "\nThe public verification message could not be posted.";
+      }
+    }
+    // Keep private denials and technical errors; also keep a short verified
+    // fallback if Discord could not post the public message or remove the preview.
     try {
       await interaction.editReply({ content, allowedMentions: { parse: [] } });
     } catch (err) {
       console.error("[PROOF] Private result failed:", err.code || err.name);
     }
-    if (decision && sourcePanel) {
+    if (decision === "denied" && sourcePanel) {
       await postProofOutcome(interaction, sourcePanel, decision, options);
     }
   };
@@ -1465,8 +1485,7 @@ async function handleProofInteraction(interaction) {
         (roleGranted
           ? "\nYour verified access role has been granted."
           : "\nYour proof passed, but the access role could not be assigned. Contact a moderator.") +
-        (!result.safe_to_publish ? "\nYour screenshot was not reposted publicly." : "") +
-        "\nA screenshot check does not confirm authenticity, identity, or age.",
+        (!result.safe_to_publish ? "\nYour screenshot was not reposted publicly." : ""),
         "accepted", { images: publicImages, roleGranted });
     }
     const reason = result.decision === "accepted"
@@ -1913,7 +1932,41 @@ client.on("interactionCreate", async interaction => {
 // WELCOME MESSAGES AND TRIAL RESET
 // ============================================
 
+// Local join-event guard plus a Discord-side deterministic nonce. The nonce
+// is identical across processes receiving the same member join event, but
+// distinct per channel and per actual rejoin.
+const recentWelcomeJoins = new Map();
+const WELCOME_DEDUP_MS = 2 * 60 * 1000;
+
+function welcomeJoinKey(member, now = Date.now()) {
+  const joined = member.joinedTimestamp ?? member.joinedAt?.getTime() ??
+    (Math.floor(now / WELCOME_DEDUP_MS) * WELCOME_DEDUP_MS);
+  return `${member.guild.id}:${member.id}:${joined}`;
+}
+
+function welcomePingNonce(joinKey, channelId) {
+  return createHash("sha256")
+    .update(`welcome:${joinKey}:${channelId}`)
+    .digest("hex").slice(0, 24);
+}
+
+function claimWelcomeJoin(member) {
+  const now = Date.now();
+  for (const [key, expires] of recentWelcomeJoins) {
+    if (expires <= now) recentWelcomeJoins.delete(key);
+  }
+  const joinKey = welcomeJoinKey(member, now);
+  if (recentWelcomeJoins.has(joinKey)) return null;
+  recentWelcomeJoins.set(joinKey, now + WELCOME_DEDUP_MS);
+  return joinKey;
+}
+
 client.on("guildMemberAdd", async member => {
+  const joinKey = claimWelcomeJoin(member);
+  if (!joinKey) {
+    console.log("[WELCOME] Ignored duplicate join event", member.guild.id, member.id);
+    return;
+  }
   console.log(
     `New member joined: ${member.user.tag} (${member.id})`
   );
@@ -1934,7 +1987,7 @@ client.on("guildMemberAdd", async member => {
 
   const intervalMs = 200;
 
-  channelIDs.forEach((channelId, i) => {
+  [...new Set(channelIDs)].forEach((channelId, i) => {
     setTimeout(async () => {
       const channel =
         member.guild.channels.cache.get(channelId);
@@ -1942,9 +1995,12 @@ client.on("guildMemberAdd", async member => {
       if (!channel) return;
 
       try {
-        const msg = await channel.send(
-          `Hey <@${member.id}>, enjoy your stay! 😘💦`
-        );
+        const msg = await channel.send({
+          content: `Hey <@${member.id}>, enjoy your stay! 😘💦`,
+          allowedMentions: { parse: [], users: [member.id] },
+          nonce: welcomePingNonce(joinKey, channelId),
+          enforceNonce: true,
+        });
 
         setTimeout(() => {
           msg.delete().catch(() => {});
