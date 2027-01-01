@@ -538,9 +538,12 @@ client.on("guildMemberUpdate", async (oldMember, newMember) => {
 // ============================================
 
 async function sendDailyUpdate(
-  customMessage = DAILY_UPDATE_MESSAGE
+  customMessage = DAILY_UPDATE_MESSAGE, guild = null
 ) {
-  if (DAILY_UPDATE_CHANNEL_IDS.length === 0) {
+  const targetIDs = guild
+    ? DAILY_UPDATE_CHANNEL_IDS.filter(id => guild.channels.cache.has(id))
+    : DAILY_UPDATE_CHANNEL_IDS;
+  if (targetIDs.length === 0) {
     return console.error(
       "Missing DAILY_UPDATE_CHANNEL_IDS."
     );
@@ -595,13 +598,13 @@ async function sendDailyUpdate(
 
   let successfulSends = 0;
 
-  for (const channelId of DAILY_UPDATE_CHANNEL_IDS) {
+  for (const channelId of targetIDs) {
     try {
       const channel =
         await client.channels.fetch(channelId)
           .catch(() => null);
 
-      if (!channel || !channel.isTextBased()) {
+      if (!channel || !channel.isTextBased() || (guild && channel.guildId !== guild.id)) {
         console.error(
           `Could not find text channel: ${channelId}`
         );
@@ -634,8 +637,9 @@ async function sendDailyUpdate(
 
   console.log(
     `Daily update completed: ${successfulSends}/` +
-    `${DAILY_UPDATE_CHANNEL_IDS.length} channels successful.`
+    `${targetIDs.length} channels successful.`
   );
+  return successfulSends;
 }
 
 // ============================================
@@ -644,6 +648,11 @@ async function sendDailyUpdate(
 
 client.once("clientReady", () => {
   console.log(`Bot is online as ${client.user.tag}`);
+  client.application.commands.create({
+    name: "help",
+    description: "Show verification, welcome bot and voice trial commands",
+  }).then(() => console.log("[COMMAND] /help registered"))
+    .catch(err => console.error("[COMMAND] /help registration failed:", err.code || err.name));
   console.log("[PROOF] Version:", PROOF_SCAN_VERSION);
   console.log("[PROOF] OPENAI_API_KEY:", proofApiKey() ? "PRESENT" : "MISSING");
   console.log("[PROOF] Model:", PROOF_MODEL);
@@ -703,8 +712,39 @@ const PROOF_MODAL_PREFIX = "proof_scan_v6:";
 const PROOF_LEGACY_MODAL_PREFIX = "proof_scan_v1:";
 const PROOF_FILES_FIELD = "proof_screenshots";
 const PROOF_RULE_FIELD = "Proof requirements";
-const PROOF_SCAN_VERSION = "v10";
+const PROOF_SCAN_VERSION = "v11";
 const PROOF_VERIFIED_ROLE_ID = "1587164328484798474";
+
+// Persist per-channel settings inside the upload button, rather than a
+// temporary filesystem or global map. Existing v10 buttons remain valid.
+function parseProofButton(customId) {
+  if (customId === PROOF_UPLOAD_BUTTON) {
+    return { mode: "all", role: "default", last: "0" };
+  }
+  if (typeof customId !== "string") return null;
+  const match = customId.match(/^proof_upload_v1:(all|latest):(default|none|[0-9]{17,20}):(0|[0-9]{17,20})$/);
+  return match ? { mode: match[1], role: match[2], last: match[3] } : null;
+}
+function proofPanelSettings(panel) {
+  for (const row of panel?.components || []) {
+    for (const button of row.components || []) {
+      const settings = parseProofButton(button.customId);
+      if (settings) return settings;
+    }
+  }
+  return { mode: "all", role: "default", last: "0" };
+}
+function proofSettingsID(settings) {
+  return `${PROOF_UPLOAD_BUTTON}:${settings.mode}:${settings.role}:${settings.last}`;
+}
+function applyProofSettings(payload, settings) {
+  for (const row of payload.components) {
+    for (const button of row.components) {
+      if (parseProofButton(button.custom_id)) button.custom_id = proofSettingsID(settings);
+    }
+  }
+  return payload;
+}
 
 function proofModalPrefix(customId) {
   if (typeof customId !== "string") return null;
@@ -846,6 +886,8 @@ async function sendProofPanel(message) {
 
     await withProofChannelQueue(message.channel.id, async () => {
       const previous = await currentProofPanel(message.channel);
+      // Recreating a panel (for example to change its image) keeps settings.
+      buttons.components[0].setCustomId(proofSettingsID(proofPanelSettings(previous)));
       const created = await message.channel.send({
         embeds: [embed],
         components: [buttons],
@@ -870,7 +912,7 @@ function readProofPanel(message) {
   // The panel itself stores its rules, so buttons still work after a restart.
   if (!message || message.author?.id !== client.user?.id) return null;
   if (!message.components?.some(row =>
-    row.components?.some(component => component.customId === PROOF_UPLOAD_BUTTON)
+    row.components?.some(component => parseProofButton(component.customId))
   )) return null;
   const embed = message.embeds?.[0];
   if (!embed?.description) return null;
@@ -933,12 +975,18 @@ async function currentProofPanel(channel) {
     proofLatestPanels.delete(channel.id);
   }
   // On restart, rediscover the most recent official panel from history.
-  const recent = await channel.messages.fetch({ limit: 50 }).catch(() => null);
-  if (!recent || typeof recent.values !== "function") return null;
-  const panels = [...recent.values()].filter(panel => readProofPanel(panel));
-  panels.sort((a, b) => BigInt(b.id) > BigInt(a.id) ? 1 :
-    BigInt(b.id) < BigInt(a.id) ? -1 : 0);
-  return panels[0] || null;
+  for (let page = 0, before; page < 10; page++) {
+    const recent = await channel.messages.fetch({ limit: 100, ...(before ? { before } : {}) }).catch(() => null);
+    if (!recent || typeof recent.values !== "function") return null;
+    const ordered = [...recent.values()].sort(newestProofFirst);
+    const panel = ordered.find(readProofPanel);
+    if (panel) return panel;
+    if (ordered.length < 100) break;
+    const next = ordered.at(-1)?.id;
+    if (!next || next === before) break;
+    before = next;
+  }
+  return null;
 }
 
 async function removePreviousProofPanel(previous, created, channelId) {
@@ -1044,28 +1092,146 @@ async function refreshProofPanel(message, keepDescription = false) {
   }
 }
 
-async function grantProofVerifiedRole(interaction) {
+function newestProofFirst(a, b) {
+  return BigInt(b.id) > BigInt(a.id) ? 1 : BigInt(b.id) < BigInt(a.id) ? -1 : 0;
+}
+
+// Only messages authored by this bot with its exact verification-result
+// prefix are eligible for removal. Other bots and user messages are untouched.
+function proofOutcomeKind(message) {
+  if (!message || message.author?.id !== client.user?.id) return null;
+  const text = message.content || "";
+  if (/^✅ <@[0-9]+>, you have been \*\*verified\*\*!/.test(text)) return "accepted";
+  if (/^❌ <@[0-9]+>, your proof was \*\*denied\*\*/.test(text)) return "denied";
+  return null;
+}
+
+async function collectProofOutcomes(channel, lastId, maxPages = 1) {
+  const results = new Map();
+  let truncated = false;
+  // A tracked result may be older than the history window.
+  if (lastId && lastId !== "0") {
+    const last = await channel.messages.fetch({ message: lastId, force: true }).catch(() => null);
+    if (proofOutcomeKind(last)) results.set(last.id, last);
+  }
+  for (let page = 0, before; page < maxPages; page++) {
+    const recent = await channel.messages.fetch({ limit: 100, ...(before ? { before } : {}) });
+    const ordered = [...recent.values()].sort(newestProofFirst);
+    for (const message of ordered) {
+      if (proofOutcomeKind(message)) results.set(message.id, message);
+    }
+    if (ordered.length < 100) break;
+    const next = ordered.at(-1)?.id;
+    if (!next || next === before || page === maxPages - 1) {
+      truncated = true;
+      break;
+    }
+    before = next;
+  }
+  return { outcomes: [...results.values()].sort(newestProofFirst), truncated };
+}
+
+async function removeProofOutcomes(outcomes, keepId) {
+  let failed = 0;
+  for (const message of outcomes) {
+    if (message.id === keepId || !proofOutcomeKind(message)) continue;
+    try { await message.delete(); }
+    catch (err) {
+      if (err.code !== 10008) {
+        failed++;
+        console.warn("[PROOF] Old outcome removal failed:", err.code || err.name);
+      }
+    }
+  }
+  return failed;
+}
+
+function proofRoleIsSafe(role, guild) {
+  const privileged = [
+    PermissionFlagsBits.Administrator, PermissionFlagsBits.ManageGuild,
+    PermissionFlagsBits.ManageRoles, PermissionFlagsBits.ManageChannels,
+    PermissionFlagsBits.ManageWebhooks, PermissionFlagsBits.ManageMessages,
+    PermissionFlagsBits.KickMembers, PermissionFlagsBits.BanMembers,
+    PermissionFlagsBits.ModerateMembers, PermissionFlagsBits.MentionEveryone,
+  ].filter(flag => typeof flag === "bigint");
+  return role && role.guild.id === guild.id && !role.managed && role.id !== guild.id &&
+    !privileged.some(flag => role.permissions.has(flag));
+}
+
+async function configureProofPanel(message, field, value) {
+  try {
+    await withProofChannelQueue(message.channel.id, async () => {
+      const previous = await currentProofPanel(message.channel);
+      if (!previous) throw new ProofInputError("No verification panel found. Run ?verify in this channel first.");
+      const settings = proofPanelSettings(previous);
+      if (field === "mode") {
+        if (!["all", "latest"].includes(value)) {
+          throw new ProofInputError("Usage: ?verifyformat latest (only latest verified result) or ?verifyformat all (public result history).");
+        }
+        settings.mode = value;
+      } else if (field === "role") {
+        const id = (value || "").replace(/^<@&([0-9]+)>$/, "$1");
+        if (id === "none") {
+          settings.role = "none";
+        } else {
+          if (!/^[0-9]{17,20}$/.test(id)) throw new ProofInputError("Usage: ?verifyrole @Role (or role ID), or ?verifyrole none.");
+          const role = await message.guild.roles.fetch(id).catch(() => null);
+          if (!proofRoleIsSafe(role, message.guild) ||
+              !role.editable ||
+              !message.guild.members.me?.permissions.has(PermissionFlagsBits.ManageRoles)) {
+            throw new ProofInputError("Choose a non-admin role in this server. The bot needs Manage Roles and its role must be above the verification role.");
+          }
+          settings.role = id;
+        }
+      }
+      let cleanup = null;
+      if (field === "mode" && settings.mode === "latest") {
+        cleanup = await collectProofOutcomes(message.channel, settings.last, 10);
+        settings.last = cleanup.outcomes.find(m => proofOutcomeKind(m) === "accepted")?.id || "0";
+      }
+      const created = await message.channel.send(applyProofSettings(copyProofPanel(previous), settings));
+      rememberProofPanel(created, message.channel.id);
+      proofLatestPanels.set(message.channel.id, created);
+      await removePreviousProofPanel(previous, created, message.channel.id);
+      if (cleanup) {
+        const failed = await removeProofOutcomes(cleanup.outcomes, settings.last);
+        if (failed || cleanup.truncated) {
+          await message.reply({
+            content: "✅ Latest-only mode enabled. " +
+              (failed ? `${failed} old result(s) could not be deleted. ` : "") +
+              (cleanup.truncated ? "Only the most recent 1,000 channel messages plus the tracked result were checked; older results may remain." : ""),
+            allowedMentions: { parse: [] },
+          }).catch(() => {});
+        }
+      }
+      await message.react("✅").catch(() => {});
+    });
+  } catch (err) {
+    console.error("[PROOF] Settings update failed:", err.code || err.name);
+    await message.reply({
+      content: err instanceof ProofInputError ? err.message : "❌ Could not update the verification panel. Check channel permissions.",
+      allowedMentions: { parse: [] },
+    }).catch(() => {});
+  }
+}
+
+async function grantProofVerifiedRole(interaction, settings) {
   try {
     const guild = interaction.guild || client.guilds?.cache?.get(interaction.guildId);
     if (!guild || guild.id !== interaction.guildId) {
       console.warn("[PROOF] Role not granted: guild unavailable");
       return false;
     }
-    const role = await guild.roles.fetch(PROOF_VERIFIED_ROLE_ID).catch(() => null);
-    if (!role || role.id !== PROOF_VERIFIED_ROLE_ID || role.guild.id !== guild.id) {
-      console.warn("[PROOF] Verified role not found in guild", guild.id);
+    if (settings.role === "none") return null;
+    const roleId = settings.role === "default" ? PROOF_VERIFIED_ROLE_ID : settings.role;
+    const role = await guild.roles.fetch(roleId).catch(() => null);
+    if (!role || role.id !== roleId || role.guild.id !== guild.id) {
+      // The original role does not exist on a newly added server.
+      if (settings.role === "default") return null;
+      console.warn("[PROOF] Configured verified role not found in guild", guild.id);
       return false;
     }
-    // Proof verification must never grant moderation/administrative privileges.
-    const privileged = [
-      PermissionFlagsBits.Administrator, PermissionFlagsBits.ManageGuild,
-      PermissionFlagsBits.ManageRoles, PermissionFlagsBits.ManageChannels,
-      PermissionFlagsBits.ManageWebhooks, PermissionFlagsBits.ManageMessages,
-      PermissionFlagsBits.KickMembers, PermissionFlagsBits.BanMembers,
-      PermissionFlagsBits.ModerateMembers, PermissionFlagsBits.MentionEveryone,
-    ].filter(flag => typeof flag === "bigint");
-    if (role.managed || role.id === guild.id ||
-        privileged.some(flag => role.permissions.has(flag))) {
+    if (!proofRoleIsSafe(role, guild)) {
       console.warn("[PROOF] Refusing to grant a managed or privileged verification role");
       return false;
     }
@@ -1112,12 +1278,20 @@ async function postProofOutcome(interaction, sourcePanel, decision, options = {}
   let publicResultPosted = false;
   try {
     await withProofChannelQueue(channel.id, async () => {
+      // Read CURRENT settings, not stale settings from an open modal.
+      const previous = await currentProofPanel(channel) || sourcePanel;
+      if (!readProofPanel(previous)) return;
+      const settings = proofPanelSettings(previous);
+      // Latest-only mode keeps the last successful public result untouched on denials.
+      if (settings.mode === "latest" && decision === "denied") return;
       // Publish only screenshots that passed the public-content check and were
       // uploaded using the new form that clearly warns about public posting.
       const content = decision === "accepted"
         ? (options.roleGranted
           ? `✅ <@${interaction.user.id}>, you have been **verified**! Enjoy **cams + website access**!`
-          : `✅ <@${interaction.user.id}>, you have been **verified**! Your access role could not be assigned; please contact a moderator.`)
+          : options.roleGranted === null
+            ? `✅ <@${interaction.user.id}>, you have been **verified**!`
+            : `✅ <@${interaction.user.id}>, you have been **verified**! Your access role could not be assigned; please contact a moderator.`)
         : (["mismatch", "insufficient"].includes(options.reason)
           ? `❌ <@${interaction.user.id}>, your proof was **denied**. X Post not found.`
           : `❌ <@${interaction.user.id}>, your proof was **denied**. Check your private result for details.`);
@@ -1126,13 +1300,14 @@ async function postProofOutcome(interaction, sourcePanel, decision, options = {}
         content,
         allowedMentions: { parse: [], users: [interaction.user.id] },
       };
+      let resultMessage;
       try {
-        await channel.send(attachments.length ? { ...payload, files: attachments } : payload);
+        resultMessage = await channel.send(attachments.length ? { ...payload, files: attachments } : payload);
       } catch (err) {
         if (!attachments.length) throw err;
         // Keep the outcome and refresh the panel even when attaching files fails.
         console.error("[PROOF] Result attachment failed:", err.code || err.name);
-        await channel.send({
+        resultMessage = await channel.send({
           ...payload,
           content: content + "\n⚠️ The screenshots could not be attached.",
         });
@@ -1140,13 +1315,21 @@ async function postProofOutcome(interaction, sourcePanel, decision, options = {}
       publicResultPosted = true;
       // Prefer the newest panel; never overwrite a newer administrator edit
       // with stale settings from an earlier open upload form.
-      const previous = await currentProofPanel(channel) || sourcePanel;
-      if (!readProofPanel(previous)) return;
-      const created = await channel.send(copyProofPanel(previous));
-      rememberProofPanel(created, channel.id);
-      proofLatestPanels.set(channel.id, created);
-      // Delete only after the replacement has been posted successfully.
-      await removePreviousProofPanel(previous, created, channel.id);
+      const priorResultId = settings.last;
+      if (decision === "accepted") settings.last = resultMessage.id;
+      try {
+        const created = await channel.send(applyProofSettings(copyProofPanel(previous), settings));
+        rememberProofPanel(created, channel.id);
+        proofLatestPanels.set(channel.id, created);
+        await removePreviousProofPanel(previous, created, channel.id);
+      } finally {
+        // Never remove the previous approved proof before the new result exists.
+        // Even if the panel send fails, keep only the new approved result.
+        if (settings.mode === "latest" && decision === "accepted") {
+          const { outcomes } = await collectProofOutcomes(channel, priorResultId);
+          await removeProofOutcomes(outcomes, resultMessage.id);
+        }
+      }
     });
   } catch (err) {
     // A failed public ping or refresh must not turn an accepted scan into a denial.
@@ -1156,13 +1339,19 @@ async function postProofOutcome(interaction, sourcePanel, decision, options = {}
 }
 
 async function sendProofStatus(message) {
+  const panel = await currentProofPanel(message.channel);
+  const settings = proofPanelSettings(panel);
+  const roleId = settings.role === "default" ? PROOF_VERIFIED_ROLE_ID : settings.role;
+  const role = roleId === "none" ? null : await message.guild.roles.fetch(roleId).catch(() => null);
   return message.reply({
     content:
       "**Screenshot Verification Status**\n" +
       "Bot version: " + PROOF_SCAN_VERSION + "\n" +
       "OPENAI_API_KEY: " + (proofApiKey() ? "✅ PRESENT" : "❌ MISSING") + "\n" +
       "Model: " + PROOF_MODEL + "\n" +
-      "Verified role: " + PROOF_VERIFIED_ROLE_ID + "\n" +
+      "Verification panel: " + (panel ? "Present" : "Not found") + "\n" +
+      "Display format: " + settings.mode + "\n" +
+      "Verified role: " + (role ? `<@&${role.id}>` : "None configured in this server") + "\n" +
       "File upload support: " + (proofUploadSupported() ? "✅ Supported" : "❌ Update discord.js") + "\n" +
       "Process: " + process.pid + "\n" +
       "Active scans: " + proofActiveCount + "\n" +
@@ -1374,7 +1563,7 @@ function proofReused(images, guildId, userId) {
 }
 
 async function handleProofInteraction(interaction) {
-  if (interaction.isButton() && interaction.customId === PROOF_UPLOAD_BUTTON) {
+  if (interaction.isButton() && parseProofButton(interaction.customId)) {
     if (!interaction.guildId || !readProofPanel(interaction.message)) {
       return interaction.reply(proofPrivate("❌ Invalid verification panel."));
     }
@@ -1520,11 +1709,13 @@ async function handleProofInteraction(interaction) {
         });
       }
       console.log("[PROOF] Accepted visible evidence", interaction.guildId, interaction.user.id);
-      const roleGranted = await grantProofVerifiedRole(interaction);
+      const livePanel = await currentProofPanel(interaction.channel) || sourcePanel;
+      const roleGranted = await grantProofVerifiedRole(interaction, proofPanelSettings(livePanel));
       return await answer("✅ **Verified** — " + PROOF_REASON_MESSAGES.met +
         (roleGranted
           ? "\nYour verified access role has been granted."
-          : "\nYour proof passed, but the access role could not be assigned. Contact a moderator.") +
+          : roleGranted === null ? "\nNo access role is configured in this channel."
+            : "\nYour proof passed, but the access role could not be assigned. Contact a moderator.") +
         (!result.safe_to_publish ? "\nYour screenshot was not reposted publicly." : ""),
         "accepted", { images: publicImages, roleGranted });
     }
@@ -1558,6 +1749,31 @@ async function handleProofInteraction(interaction) {
 // MESSAGE COMMANDS
 // ============================================
 
+function botHelpContent(isAdmin) {
+  const basic = "**Bot commands**\n" +
+    "`/help` or `?help` — show this guide.\n" +
+    "`?ping` — check if the bot is online.";
+  if (!isAdmin) return basic + "\nTo submit proof, use the Upload Screenshots button on the verification panel.";
+  return basic + "\n\n**Verification (run in the verification channel)**\n" +
+    "`?verify IMAGE_URL START_CHANNEL INSTANT_ACCESS_URL` — create or update the panel. Use - for no image or buy link.\n" +
+    "Optional: append `| TITLE | DESCRIPTION | PROOF_CRITERIA`.\n" +
+    "`?verifyrefresh` — repost with the current default instructions.\n" +
+    "`?verifyrefresh keep` — repost without changing the text.\n" +
+    "`?verifyformat latest` — keep only the newest approved public result; denials stay private.\n" +
+    "`?verifyformat all` — show public accepted and denied result history.\n" +
+    "`?verifyrole @Role` — set this panel's verification role.\n" +
+    "`?verifyrole none` — verify proof without assigning a role.\n" +
+    "`?proofstatus` — check settings, scanner status and scan count.\n\n" +
+    "**VIP and updates**\n" +
+    "`?vip IMAGE_URL ACCESS_URL CHANNEL_LINK` — post a VIP redemption panel.\n" +
+    "`?dailytest [message]` — manually send the daily update in configured channels in this server.\n\n" +
+    "**Voice trials**\n" +
+    "`?joinvc [channel]` — join a voice channel.\n" +
+    "`?leavevc` — disconnect the bot.\n" +
+    "`?vcstatus` — view trial settings and status.\n" +
+    "`?vcreset @user` — reset a member's voice trial.";
+}
+
 client.on("messageCreate", async message => {
   if (message.author.bot || !message.guild) return;
 
@@ -1582,6 +1798,10 @@ client.on("messageCreate", async message => {
     });
   }
 
+  if (command === "?help") {
+    return message.reply({ content: botHelpContent(isAdmin), allowedMentions: { parse: [] } }).catch(console.error);
+  }
+
   // Basic connectivity test.
   if (command === "?ping") {
     return message.reply(
@@ -1598,6 +1818,8 @@ client.on("messageCreate", async message => {
     "?vip",
     "?verify",
     "?verifyrefresh",
+    "?verifyformat",
+    "?verifyrole",
     "?proofstatus",
   ];
 
@@ -1612,6 +1834,12 @@ client.on("messageCreate", async message => {
   }
   if (command === "?verifyrefresh") {
     return refreshProofPanel(message, args[1]?.toLowerCase() === "keep");
+  }
+  if (command === "?verifyformat") {
+    return configureProofPanel(message, "mode", args[1]?.toLowerCase());
+  }
+  if (command === "?verifyrole") {
+    return configureProofPanel(message, "role", args[1]);
   }
   if (command === "?proofstatus") {
     return sendProofStatus(message);
@@ -1815,10 +2043,12 @@ client.on("messageCreate", async message => {
     try {
       const customMessage = args.slice(1).join(" ");
 
-      await sendDailyUpdate(
-        customMessage || DAILY_UPDATE_MESSAGE
+      const sent = await sendDailyUpdate(
+        customMessage || DAILY_UPDATE_MESSAGE,
+        message.guild
       );
 
+      if (!sent) return message.reply("No daily update was sent to the configured channels in this server.");
       return message.react("✅");
 
     } catch (err) {
@@ -1891,6 +2121,11 @@ client.on("messageCreate", async message => {
 // ============================================
 
 client.on("interactionCreate", async interaction => {
+  if (interaction.isChatInputCommand() && interaction.commandName === "help") {
+    const admin = interaction.guild?.ownerId === interaction.user.id ||
+      interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
+    return interaction.reply(proofPrivate(botHelpContent(admin))).catch(console.error);
+  }
   console.log("INTERACTION RECEIVED:", {
     guild: interaction.guildId,
     button: interaction.customId,
@@ -1898,7 +2133,7 @@ client.on("interactionCreate", async interaction => {
   });
 
   if (
-    (interaction.isButton() && interaction.customId === PROOF_UPLOAD_BUTTON) ||
+    (interaction.isButton() && parseProofButton(interaction.customId)) ||
     (interaction.isModalSubmit() && proofModalPrefix(interaction.customId))
   ) {
     try {
