@@ -703,7 +703,7 @@ const PROOF_MODAL_PREFIX = "proof_scan_v6:";
 const PROOF_LEGACY_MODAL_PREFIX = "proof_scan_v1:";
 const PROOF_FILES_FIELD = "proof_screenshots";
 const PROOF_RULE_FIELD = "Proof requirements";
-const PROOF_SCAN_VERSION = "v9";
+const PROOF_SCAN_VERSION = "v10";
 const PROOF_VERIFIED_ROLE_ID = "1587164328484798474";
 
 function proofModalPrefix(customId) {
@@ -775,6 +775,14 @@ function proofTutorialText(url) {
     : "[Start](" + url + ")";
 }
 
+function defaultProofDescription(tutorialURL) {
+  return "**Follow the simple steps below to unlock your NSFW content!:**\n\n" +
+    `> 1. Visit ${proofTutorialText(tutorialURL)} and complete the task.\n` +
+    "> 2. Complete **1 x post**.\n" +
+    "> 3. Press **Upload Screenshots** and show proof of your completed post.\n" +
+    "> 4. Done, enjoy your free access!";
+}
+
 function parseProofPanel(message) {
   // ?verify IMAGE_URL TUTORIAL_URL BUY_URL
   // Optional: | TITLE | DESCRIPTION | SCANNING CRITERIA
@@ -792,14 +800,7 @@ function parseProofPanel(message) {
   const tutorialURL = proofTutorialLink(links[1], message.guild.id);
   const buyURL = links[2] === "-" ? null : proofHTTPS(links[2], "Buy link");
   const title = parts[0] || "🔞 Get Your FREE NSFW Content!";
-  const description = (parts[1] ||
-    "**Follow the simple steps below to unlock your NSFW content!:**\n\n" +
-    `> 1. Visit ${proofTutorialText(tutorialURL)} to see how it works.\n` +
-    "> 2. **Complete the task.**\n" +
-    "> 3. Complete **1 x post**.\n" +
-    "> 4. Press **Upload Screenshots** and show proof of your completed post.\n" +
-    "> 5. Done, enjoy your free access!"
-  ).replace(/\\n/g, "\n");
+  const description = (parts[1] || defaultProofDescription(tutorialURL)).replace(/\\n/g, "\n");
   const rules = parts[2]?.replace(/\\n/g, "\n") || null;
 
   if (!title.trim() || title.length > 256 ||
@@ -1002,6 +1003,45 @@ function copyProofPanel(panel) {
     })),
     allowedMentions: { parse: [] },
   };
+}
+
+// Repost the current verification panel, retaining its image, title, links and rules.
+// By default update its instructions to the current standard; "keep" preserves custom text.
+async function refreshProofPanel(message, keepDescription = false) {
+  try {
+    await withProofChannelQueue(message.channel.id, async () => {
+      const previous = await currentProofPanel(message.channel);
+      if (!previous) {
+        throw new ProofInputError(
+          "No verification panel found in this channel. Run ?verify to create one."
+        );
+      }
+      const payload = copyProofPanel(previous);
+      if (!keepDescription) {
+        const links = payload.components.flatMap(row => row.components)
+          .filter(button => button.style === ButtonStyle.Link && button.url);
+        const tutorialButton = links.find(button => /\b(start|tutorial)\b/i.test(button.label || "")) || links[0];
+        if (!tutorialButton) {
+          throw new ProofInputError("The current panel has no Start link. Run ?verify to recreate it.");
+        }
+        payload.embeds[0].description = defaultProofDescription(
+          proofHTTPS(tutorialButton.url, "Start link")
+        );
+      }
+      const created = await message.channel.send(payload);
+      rememberProofPanel(created, message.channel.id);
+      proofLatestPanels.set(message.channel.id, created);
+      await removePreviousProofPanel(previous, created, message.channel.id);
+    });
+  } catch (err) {
+    console.error("[PROOF] Manual panel refresh failed:", err.code || err.name);
+    await message.reply({
+      content: err instanceof ProofInputError
+        ? err.message
+        : "❌ Could not refresh the verification panel. Check bot permissions.",
+      allowedMentions: { parse: [] },
+    }).catch(() => {});
+  }
 }
 
 async function grantProofVerifiedRole(interaction) {
@@ -1557,6 +1597,7 @@ client.on("messageCreate", async message => {
     "?dailytest",
     "?vip",
     "?verify",
+    "?verifyrefresh",
     "?proofstatus",
   ];
 
@@ -1568,6 +1609,9 @@ client.on("messageCreate", async message => {
 
   if (command === "?verify") {
     return sendProofPanel(message);
+  }
+  if (command === "?verifyrefresh") {
+    return refreshProofPanel(message, args[1]?.toLowerCase() === "keep");
   }
   if (command === "?proofstatus") {
     return sendProofStatus(message);
