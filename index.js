@@ -713,7 +713,7 @@ const PROOF_MODAL_PREFIX = "proof_scan_v6:";
 const PROOF_LEGACY_MODAL_PREFIX = "proof_scan_v1:";
 const PROOF_FILES_FIELD = "proof_screenshots";
 const PROOF_RULE_FIELD = "Proof requirements";
-const PROOF_SCAN_VERSION = "v11";
+const PROOF_SCAN_VERSION = "v13";
 const PROOF_VERIFIED_ROLE_ID = "1587164328484798474";
 
 // Persist per-channel settings inside the upload button, rather than a
@@ -1099,12 +1099,73 @@ function newestProofFirst(a, b) {
 
 // Only messages authored by this bot with its exact verification-result
 // prefix are eligible for removal. Other bots and user messages are untouched.
+const PROOF_LATEST_TITLE = "Latest Verification";
+function isLatestProofOutcome(message) {
+  return message?.author?.id === client.user?.id &&
+    /^<@[0-9]+>$/.test(message.content || "") &&
+    message.embeds?.length === 1 &&
+    message.embeds[0].title === PROOF_LATEST_TITLE &&
+    message.embeds[0].description?.startsWith("✅ **Verified**");
+}
+
 function proofOutcomeKind(message) {
   if (!message || message.author?.id !== client.user?.id) return null;
+  if (isLatestProofOutcome(message)) return "accepted";
   const text = message.content || "";
   if (/^✅ <@[0-9]+>, you have been \*\*verified\*\*!/.test(text)) return "accepted";
   if (/^❌ <@[0-9]+>, your proof was \*\*denied\*\*/.test(text)) return "denied";
   return null;
+}
+
+// Native embed timestamps are displayed in each Discord member's local time.
+function latestProofEmbed({ timestamp = new Date().toISOString(), roleGranted, imageName, attachmentFailed = false } = {}) {
+  let description = "✅ **Verified**";
+  if (roleGranted === false) {
+    description += "\n⚠️ Access role could not be assigned. Contact a moderator.";
+  }
+  if (attachmentFailed) description += "\n⚠️ The screenshot could not be attached.";
+  const embed = {
+    title: PROOF_LATEST_TITLE,
+    description,
+    color: 0x2ecc71,
+    timestamp,
+    footer: { text: "Verified at" },
+  };
+  if (imageName) embed.image = { url: "attachment://" + imageName };
+  return embed;
+}
+
+async function modernizeLatestProofOutcome(message) {
+  if (!message || isLatestProofOutcome(message) ||
+      proofOutcomeKind(message) !== "accepted") return true;
+  const user = message.content.match(/^✅ <@([0-9]+)>, you have been \*\*verified\*\*!/);
+  if (!user) return true;
+  // Only reference the already-approved existing attachments; do not fetch,
+  // rescan or reupload old screenshots or ping the member a second time.
+  const files = [...(message.attachments?.values() || [])];
+  const image = files.find(file => /^proof-\d+\.(png|jpg|webp)$/i.test(file.name || "") &&
+    (!file.contentType || file.contentType.startsWith("image/")));
+  const createdAt = message.createdTimestamp || Number((BigInt(message.id) >> 22n) + 1420070400000n);
+  const roleGranted = message.content.includes("could not be assigned") ? false : undefined;
+  try {
+    await message.edit({
+      content: `<@${user[1]}>`,
+      embeds: [latestProofEmbed({
+        timestamp: new Date(createdAt).toISOString(),
+        roleGranted,
+        imageName: image?.name,
+        attachmentFailed: message.content.includes("could not be attached"),
+      })],
+      // Discord retains existing attachments by default when editing; list
+      // their IDs explicitly so the image reference stays on the same message.
+      attachments: files.map(file => ({ id: file.id })),
+      allowedMentions: { parse: [], users: [], repliedUser: false },
+    });
+    return true;
+  } catch (err) {
+    console.warn("[PROOF] Existing latest result format update failed:", err.code || err.name);
+    return false;
+  }
 }
 
 async function collectProofOutcomes(channel, lastId, maxPages = 1) {
@@ -1195,11 +1256,14 @@ async function configureProofPanel(message, field, value) {
       proofLatestPanels.set(message.channel.id, created);
       await removePreviousProofPanel(previous, created, message.channel.id);
       if (cleanup) {
+        const latest = cleanup.outcomes.find(m => m.id === settings.last);
+        const updated = await modernizeLatestProofOutcome(latest);
         const failed = await removeProofOutcomes(cleanup.outcomes, settings.last);
-        if (failed || cleanup.truncated) {
+        if (failed || cleanup.truncated || !updated) {
           await message.reply({
             content: "✅ Latest-only mode enabled. " +
               (failed ? `${failed} old result(s) could not be deleted. ` : "") +
+              (!updated ? "The existing result could not be reformatted; new successful verifications will use the new embed. " : "") +
               (cleanup.truncated ? "Only the most recent 1,000 channel messages plus the tracked result were checked; older results may remain." : ""),
             allowedMentions: { parse: [] },
           }).catch(() => {});
@@ -1297,9 +1361,17 @@ async function postProofOutcome(interaction, sourcePanel, decision, options = {}
           ? `❌ <@${interaction.user.id}>, your proof was **denied**. X Post not found.`
           : `❌ <@${interaction.user.id}>, your proof was **denied**. Check your private result for details.`);
       const attachments = proofImageAttachments(options.images || []);
+      const latest = settings.mode === "latest" && decision === "accepted";
+      const timestamp = new Date().toISOString();
       const payload = {
-        content,
+        // A content mention still pings the submitter; embedded mentions alone do not.
+        content: latest ? `<@${interaction.user.id}>` : content,
         allowedMentions: { parse: [], users: [interaction.user.id] },
+        ...(latest ? { embeds: [latestProofEmbed({
+          timestamp,
+          roleGranted: options.roleGranted,
+          imageName: attachments[0]?.name,
+        })] } : {}),
       };
       let resultMessage;
       try {
@@ -1308,7 +1380,10 @@ async function postProofOutcome(interaction, sourcePanel, decision, options = {}
         if (!attachments.length) throw err;
         // Keep the outcome and refresh the panel even when attaching files fails.
         console.error("[PROOF] Result attachment failed:", err.code || err.name);
-        resultMessage = await channel.send({
+        resultMessage = await channel.send(latest ? {
+          ...payload,
+          embeds: [latestProofEmbed({ timestamp, roleGranted: options.roleGranted, attachmentFailed: true })],
+        } : {
           ...payload,
           content: content + "\n⚠️ The screenshots could not be attached.",
         });
@@ -1760,7 +1835,7 @@ function botHelpContent(isAdmin) {
     "Optional: append `| TITLE | DESCRIPTION | PROOF_CRITERIA`.\n" +
     "`?verifyrefresh` — repost with the current default instructions.\n" +
     "`?verifyrefresh keep` — repost without changing the text.\n" +
-    "`?verifyformat latest` — keep only the newest approved public result; denials stay private.\n" +
+    "`?verifyformat latest` — keep only the newest approved result in a timestamped proof embed; run again to update the current result.\n" +
     "`?verifyformat all` — show public accepted and denied result history.\n" +
     "`?verifyrole @Role` — set this panel's verification role.\n" +
     "`?verifyrole none` — verify proof without assigning a role.\n" +
